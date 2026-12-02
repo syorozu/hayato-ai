@@ -4,7 +4,7 @@ import { NextResponse } from "next/server";
 // "Charon" = クールで落ち着いた青年（抑揚が自然でおすすめ）
 // "Orus"   = 芯が強く自信家な青年
 // "Puck"   = 若々しく少し高めの元気な青年
-const VOICE_NAME = "Charon";
+const VOICE_NAME = "Puck";
 
 // 生PCMが返ってきた場合でもブラウザで必ず再生できるようWAVヘッダーを保証
 function ensureWavBase64(base64Data: string, mimeType: string): string {
