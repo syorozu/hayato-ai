@@ -21,19 +21,23 @@ export default function Home() {
   const [isLoading, setIsLoading] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [realVolume, setRealVolume] = useState(0);
   const [mouthOpen, setMouthOpen] = useState(false);
-  const [isTestingMouth, setIsTestingMouth] = useState(false);
-  const [isAutoLoop, setIsAutoLoop] = useState(true); // ハンズフリー連続会話（デフォルトON）
+  const [isAutoLoop, setIsAutoLoop] = useState(true);
   const [history, setHistory] = useState<ChatMessage[]>([]);
 
   const recognitionRef = useRef<any>(null);
   const isAutoLoopRef = useRef(true);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const usingFallbackSpeechRef = useRef(false);
 
   useEffect(() => {
     isAutoLoopRef.current = isAutoLoop;
   }, [isAutoLoop]);
 
-  // 高品質音声を事前にブラウザへロード
   useEffect(() => {
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.getVoices();
@@ -41,13 +45,41 @@ export default function Home() {
         window.speechSynthesis.getVoices();
       };
     }
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      try {
+        activeSourceRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      audioCtxRef.current?.close();
+    };
   }, []);
 
-  // 話している間の口パクアニメーション
-  const activeSpeaking = isSpeaking || isTestingMouth;
+  // iPhone Safari 対策：必ずタップ操作の瞬間に AudioContext を解除する
+  const unlockAudioContext = async () => {
+    if (typeof window === "undefined") return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext })
+        .webkitAudioContext;
+    if (!audioCtxRef.current) {
+      const ctx = new AudioCtx();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.connect(ctx.destination);
+      audioCtxRef.current = ctx;
+      analyserRef.current = analyser;
+    }
+    if (audioCtxRef.current.state === "suspended") {
+      await audioCtxRef.current.resume();
+    }
+  };
+
+  // フォールバック音声（ブラウザTTS）時のみ疑似口パク
   useEffect(() => {
-    if (!activeSpeaking) {
-      setMouthOpen(false);
+    if (!isSpeaking || !usingFallbackSpeechRef.current) {
+      if (!isSpeaking) setMouthOpen(false);
       return;
     }
     setMouthOpen(true);
@@ -55,9 +87,9 @@ export default function Home() {
       setMouthOpen((prev) => (Math.random() < 0.72 ? !prev : true));
     }, 110);
     return () => clearInterval(timer);
-  }, [activeSpeaking]);
+  }, [isSpeaking]);
 
-  // マイク認識の起動処理
+  // マイク認識起動
   const startListening = () => {
     const win = window as unknown as IWindow;
     const SpeechRecognition =
@@ -91,7 +123,6 @@ export default function Home() {
 
     recognition.onerror = () => {
       setIsListening(false);
-      // 連続通話モードなら少し間を置いて再起動
       if (isAutoLoopRef.current) {
         setTimeout(() => startListening(), 1000);
       }
@@ -109,15 +140,16 @@ export default function Home() {
     }
   };
 
-  // 音声読み上げ（ハヤトが話し終わると自動でマイク再起動＝Google風ハンズフリー！）
-  const speakText = (text: string) => {
+  // ブラウザ音声へのフォールバック（歪みのない自然な設定）
+  const speakFallbackBrowser = (text: string) => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
+    usingFallbackSpeechRef.current = true;
 
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = "ja-JP";
-    utterance.rate = 1.12; // クールでテンポの良い早口
-    utterance.pitch = 1.22; // クールな青年の高めトーン
+    utterance.rate = 1.04;
+    utterance.pitch = 1.0; // ★歪みの原因だった高いピッチ加工を解除
 
     const voices = window.speechSynthesis.getVoices();
     const naturalVoice =
@@ -143,32 +175,114 @@ export default function Home() {
     if (naturalVoice) utterance.voice = naturalVoice;
 
     utterance.onstart = () => setIsSpeaking(true);
-
-    // ★重要：ハヤトのセリフが終わったら、自動でマイクをONにする！
     utterance.onend = () => {
       setIsSpeaking(false);
+      usingFallbackSpeechRef.current = false;
       if (isAutoLoopRef.current) {
-        setTimeout(() => {
-          startListening();
-        }, 350);
+        setTimeout(() => startListening(), 350);
       }
     };
-
     utterance.onerror = () => {
       setIsSpeaking(false);
-      if (isAutoLoopRef.current) {
-        setTimeout(() => {
-          startListening();
-        }, 350);
-      }
+      usingFallbackSpeechRef.current = false;
     };
 
     window.speechSynthesis.speak(utterance);
   };
 
-  // メッセージ送信（会話履歴もサーバーへ送る）
+  // ★人間レベルAI音声（Gemini 3.8 TTS）を再生＋口パク完全同期
+  const speakText = async (text: string) => {
+    // 再生中の音声があれば停止
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    try {
+      activeSourceRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+
+    try {
+      const res = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ passcode, text }),
+      });
+
+      const data = (await res.json()) as {
+        audioBase64?: string;
+        fallback?: boolean;
+      };
+
+      if (!res.ok || !data.audioBase64 || data.fallback) {
+        speakFallbackBrowser(text);
+        return;
+      }
+
+      await unlockAudioContext();
+      const ctx = audioCtxRef.current;
+      const analyser = analyserRef.current;
+      if (!ctx || !analyser) {
+        speakFallbackBrowser(text);
+        return;
+      }
+
+      // Base64 WAV をバイナリに変換してデコード
+      const binary = atob(data.audioBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+
+      const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(analyser);
+      activeSourceRef.current = source;
+      usingFallbackSpeechRef.current = false;
+
+      // リアルタイム音量測定ループ（声に合わせて口パク）
+      const waveData = new Uint8Array(analyser.fftSize);
+      const updateMouth = () => {
+        analyser.getByteTimeDomainData(waveData);
+        let sumSq = 0;
+        for (let i = 0; i < waveData.length; i++) {
+          const v = (waveData[i] - 128) / 128;
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / waveData.length);
+        const vol = Math.min(1, rms * 4.5);
+        setRealVolume(vol);
+        setMouthOpen(vol > 0.07);
+        rafRef.current = requestAnimationFrame(updateMouth);
+      };
+
+      setIsSpeaking(true);
+      rafRef.current = requestAnimationFrame(updateMouth);
+
+      source.onended = () => {
+        if (rafRef.current) cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+        setRealVolume(0);
+        setMouthOpen(false);
+        setIsSpeaking(false);
+        if (isAutoLoopRef.current) {
+          setTimeout(() => startListening(), 350);
+        }
+      };
+
+      source.start(0);
+    } catch (err) {
+      console.warn("Neural TTS play failed, using browser fallback:", err);
+      speakFallbackBrowser(text);
+    }
+  };
+
+  // メッセージ送信
   const sendMessage = async (messageText: string) => {
     if (!messageText.trim() || isLoading) return;
+    await unlockAudioContext();
 
     setErrorMsg("");
     setIsLoading(true);
@@ -198,7 +312,7 @@ export default function Home() {
       const replyText = data.reply;
       setSubtitle(replyText);
       setHistory([...newHistory, { role: "assistant", content: replyText }]);
-      speakText(replyText);
+      await speakText(replyText);
       setInputText("");
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "エラーが発生しました。";
@@ -209,19 +323,19 @@ export default function Home() {
     }
   };
 
-  // 起動（BOOT）
   const handleBoot = async () => {
     if (!passcode) {
       setErrorMsg("認証コードを入力してください。");
       return;
     }
+    await unlockAudioContext();
     setErrorMsg("");
     setIsBooted(true);
     await sendMessage("システムが起動した。短くカッコよく挨拶してくれ。");
   };
 
-  // 連続会話モードのON/OFF切り替え
-  const toggleAutoLoop = () => {
+  const toggleAutoLoop = async () => {
+    await unlockAudioContext();
     const next = !isAutoLoop;
     setIsAutoLoop(next);
     if (!next) {
@@ -232,16 +346,18 @@ export default function Home() {
     }
   };
 
-  const visualVolume = activeSpeaking
-    ? mouthOpen
-      ? 0.65
-      : 0.25
+  const visualVolume = isSpeaking
+    ? usingFallbackSpeechRef.current
+      ? mouthOpen
+        ? 0.65
+        : 0.25
+      : Math.max(0.15, realVolume)
     : isListening
     ? 0.4
     : 0;
 
   return (
-    <main className="min-h-dvh bg-slate-950 text-cyan-100 flex flex-col items-center justify-between p-5 font-mono select-none overflow-hidden">
+    <main className="min-h-dvh bg-slate-950 text-cyan-100 flex flex-col items-center justify-between p-4 sm:p-5 font-mono select-none overflow-x-hidden">
       {/* ヘッダーHUD */}
       <header className="w-full max-w-md flex items-center justify-between border-b border-cyan-500/30 pb-3">
         <div>
@@ -249,7 +365,7 @@ export default function Home() {
             TACTICAL AI INTERFACE
           </p>
           <h1 className="text-xl font-bold tracking-widest text-cyan-300">
-            HAYATO <span className="text-xs font-normal text-cyan-500">v3.3 GROQ</span>
+            HAYATO <span className="text-xs font-normal text-cyan-500">v3.8 NEURAL</span>
           </h1>
         </div>
         <div className="flex items-center gap-2 text-xs">
@@ -262,7 +378,7 @@ export default function Home() {
           />
           <span className="uppercase tracking-wider text-cyan-200/80">
             {isBooted
-              ? activeSpeaking
+              ? isSpeaking
                 ? "SPEAKING"
                 : isListening
                 ? "LISTENING"
@@ -289,7 +405,7 @@ export default function Home() {
             className="relative w-full transition-transform duration-75 ease-out will-change-transform"
             style={{
               transform: `translateY(${
-                activeSpeaking ? -visualVolume * 10 : 0
+                isSpeaking ? -visualVolume * 10 : 0
               }px) scale(${1.02 + visualVolume * 0.03})`,
             }}
           >
@@ -330,18 +446,14 @@ export default function Home() {
           <div className="pointer-events-none absolute top-2.5 right-3 flex items-center gap-1.5 bg-slate-950/70 px-2 py-0.5 rounded border border-cyan-500/30 text-[10px] tracking-widest text-cyan-300">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
-                activeSpeaking
+                isSpeaking
                   ? "bg-cyan-300 animate-ping"
                   : isListening
                   ? "bg-amber-400 animate-ping"
                   : "bg-cyan-700"
               }`}
             />
-            {activeSpeaking
-              ? "SPEAKING"
-              : isListening
-              ? "LISTENING"
-              : "STANDBY"}
+            {isSpeaking ? "SPEAKING" : isListening ? "LISTENING" : "STANDBY"}
           </div>
 
           {/* 下部波形バー */}
@@ -362,7 +474,7 @@ export default function Home() {
         </div>
 
         {/* 字幕エリア */}
-        <div className="mt-5 w-full min-h-[76px] rounded-xl bg-slate-900/80 border border-cyan-500/25 p-3.5 text-center flex items-center justify-center">
+        <div className="mt-4 w-full min-h-[76px] rounded-xl bg-slate-900/80 border border-cyan-500/25 p-3.5 text-center flex items-center justify-center">
           <p className="text-sm leading-relaxed text-cyan-100/90 line-clamp-3">
             {subtitle}
           </p>
@@ -385,7 +497,7 @@ export default function Home() {
               placeholder="CLEARANCE CODE（認証コード）"
               value={passcode}
               onChange={(e) => setPasscode(e.target.value)}
-              className="w-full rounded-xl bg-slate-900 border border-cyan-500/40 px-4 py-3 text-center text-sm tracking-widest text-cyan-100 placeholder:text-cyan-500/40 focus:outline-none focus:border-cyan-300"
+              className="w-full rounded-xl bg-slate-900 border border-cyan-500/40 px-4 py-3 text-center text-base tracking-widest text-cyan-100 placeholder:text-cyan-500/40 focus:outline-none focus:border-cyan-300"
             />
             <button
               type="button"
@@ -398,7 +510,6 @@ export default function Home() {
           </div>
         ) : (
           <div className="space-y-2.5">
-            {/* 自動通話モードの切り替えボタン */}
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
@@ -414,7 +525,10 @@ export default function Home() {
 
               <button
                 type="button"
-                onClick={startListening}
+                onClick={async () => {
+                  await unlockAudioContext();
+                  startListening();
+                }}
                 disabled={isLoading || isSpeaking}
                 className={`py-3 rounded-xl text-xs font-bold border transition ${
                   isListening
@@ -426,7 +540,6 @@ export default function Home() {
               </button>
             </div>
 
-            {/* 文字入力欄 */}
             <div className="flex gap-2">
               <input
                 type="text"
@@ -435,7 +548,7 @@ export default function Home() {
                 onChange={(e) => setInputText(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && sendMessage(inputText)}
                 disabled={isLoading}
-                className="flex-1 rounded-xl bg-slate-900 border border-cyan-500/40 px-3.5 py-2.5 text-xs text-cyan-100 placeholder:text-cyan-500/40 focus:outline-none focus:border-cyan-300"
+                className="flex-1 rounded-xl bg-slate-900 border border-cyan-500/40 px-3.5 py-2.5 text-base sm:text-xs text-cyan-100 placeholder:text-cyan-500/40 focus:outline-none focus:border-cyan-300"
               />
               <button
                 type="button"
