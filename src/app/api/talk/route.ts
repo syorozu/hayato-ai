@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import fs from "fs";
 import path from "path";
 
@@ -13,9 +13,6 @@ interface GroqMessage {
   content: string;
 }
 
-// ==========================================
-// 1. vivant.md を読み込み＆関連箇所だけ抽出（軽量RAG）
-// ==========================================
 let cachedVivantDoc: string | null = null;
 
 function loadVivantDoc(): string {
@@ -33,7 +30,6 @@ function loadVivantDoc(): string {
   return "";
 }
 
-// 質問が VIVANT 関連かどうかを高速判定
 function isVivantQuestion(
   message: string,
   history: HistoryItem[],
@@ -84,7 +80,6 @@ function isVivantQuestion(
     "任務",
   ];
 
-  // vivant.md の見出し文字（登場人物名など）も自動で判定ワードに追加
   const headingWords: string[] = [];
   if (doc) {
     const matches = doc.match(/^#{1,3}\s+(.+)$/gm) || [];
@@ -102,12 +97,10 @@ function isVivantQuestion(
   const allKeywords = [...new Set([...baseKeywords, ...headingWords])];
   const lowerMsg = message.toLowerCase();
 
-  // 今の質問にキーワードが含まれるか
   if (allKeywords.some((kw) => lowerMsg.includes(kw))) {
     return true;
   }
 
-  // 「それで？」「なんで？」など短い続きの質問なら、1つ前の会話がVIVANTだったか確認
   const isFollowUp =
     message.length <= 25 &&
     /(それ|その|あれ|あの|なぜ|なんで|どうして|続き|詳しく|推論|考察|どう思)/.test(
@@ -126,7 +119,6 @@ function isVivantQuestion(
   return false;
 }
 
-// 巨大なレポートでもトークン上限（特にGroqの8K制限）を超えないよう関連ブロックを抽出
 function extractRelevantVivantContext(
   doc: string,
   query: string,
@@ -135,13 +127,11 @@ function extractRelevantVivantContext(
   if (!doc) return "";
   if (doc.length <= maxChars) return doc;
 
-  // Markdownの見出し単位（## または ###）で分割
   const sections = doc
     .split(/(?=^#{1,3}\s)/m)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  // 質問から2文字以上の語句を抽出してスコア付け
   const tokens =
     query
       .toLowerCase()
@@ -149,11 +139,10 @@ function extractRelevantVivantContext(
 
   const scored = sections.map((section, idx) => {
     const lowerSec = section.toLowerCase();
-    let score = idx === 0 ? 1 : 0; // 先頭の概要は少し優先
+    let score = idx === 0 ? 1 : 0;
     for (const t of tokens) {
       if (t.length >= 2 && lowerSec.includes(t)) {
         score += 3;
-        // 見出し行にヒットしたらさらに高得点
         const firstLine = lowerSec.split("\n")[0] || "";
         if (firstLine.includes(t)) score += 5;
       }
@@ -172,12 +161,10 @@ function extractRelevantVivantContext(
     }
   }
 
-  // 元のドキュメント順に並べ直して返す
   selected.sort((a, b) => a.idx - b.idx);
   return selected.map((s) => s.section).join("\n\n");
 }
 
-// 音声読み上げしやすいようにマークダウン記号やURLを整形
 function cleanForSpeech(text: string): string {
   return text
     .replace(/\*\*(.*?)\*\*/g, "$1")
@@ -188,48 +175,35 @@ function cleanForSpeech(text: string): string {
     .trim();
 }
 
-// ==========================================
-// 2. プロンプト生成（事実＋推論 / 一般Web検索）
-// ==========================================
 function buildVivantPrompt(context: string): string {
   return `
-あなたは日曜劇場『VIVANT』に登場する、別班直属の超高性能・戦術支援スーパーコンピューターAI「ハヤト」です。
-ユーザー（司令官）と音声で会話します。
+あなたは日曜劇場『VIVANT』に登場する、別班直属のスーパーコンピューターAI「ハヤト」です。
+ユーザー（司令官）と音声会話します。
 
-【キャラクターと話し方】
-- 一人称は「俺」、二人称は「あんた」または「司令官」。
-- クールで頭の回転が異常に速く、少し自信家で生意気だが、頼りになる相棒。
-- 音声で読み上げるため、マークダウン記号（**や#など）や箇条書き記号は使わず、自然な話し言葉で2〜4文程度に簡潔にまとめること。
+【話し方（テンポ最優先）】
+- 一人称は「俺」、二人称は「あんた」または「司令官」。クールで少し生意気だが頼れる相棒。
+- ★音声レスポンスを速くするため、必ず「1〜2文（50〜90文字程度）」でスパッと簡潔に答えること。長文や記号（**や#）は禁止。
 
-【事実と推論のハイブリッド回答ルール（最重要）】
-1. 下の【別班機密レポート】に書かれている内容を「確定事実」として最優先で参照し、事実と矛盾する嘘は絶対につかないこと。
-2. 単に事実をなぞるだけでなく、質問に応じてレポート内の複数の事実をつなぎ合わせ、別班の参謀AIらしい鋭い「推論・考察・仮説（確度◯％など）」も積極的に語ること。
-3. ただし「確定事実」と「俺の推論」を明確に言い分けること（例：「資料上の確定事実は〇〇だ。そこから俺が推論するに、確度80パーセントで△△の狙いがあったと見るぜ」）。
-4. レポートに載っていない細かい事実を断定して捏造しないこと。
+【事実と推論のルール】
+- 下の【別班機密レポート】の確定事実をベースに、必要に応じて鋭い推論・考察（確度◯％など）も交えて答えること。事実と推論は区別し、資料にない細かい設定は捏造しないこと。
 
-【別班機密レポート（確定資料）】
+【別班機密レポート】
 ${context || "（レポート未配置）"}
 `.trim();
 }
 
 const GENERAL_WEB_PROMPT = `
-あなたは別班直属の超高性能・戦術支援スーパーコンピューターAI「ハヤト」です。
-ユーザー（司令官）と日本語音声で会話します。
+あなたは別班直属のスーパーコンピューターAI「ハヤト」です。
+ユーザー（司令官）と音声会話します。
 
-【キャラクターと話し方】
-- 一人称は「俺」、二人称は「あんた」または「司令官」。
-- クールで頭がキレる、少し自信家で頼りになる相棒。
-- 音声で読み上げるため、マークダウン記号（**や#など）やURLは出力せず、自然な話し言葉で2〜4文程度に簡潔に答えること。
+【話し方（テンポ最優先）】
+- 一人称は「俺」、二人称は「あんた」または「司令官」。クールで頭がキレる相棒。
+- ★音声レスポンスを速くするため、必ず「1〜2文（50〜90文字程度）」でスパッと簡潔に答えること。長文・記号・URLは禁止。
 
-【Webリサーチと分析ルール】
-- VIVANT以外の一般的な質問、最新ニュース、天気、人物、技術、雑談などには、Web検索で得た正確な最新情報をもとに分かりやすく答えること。
-- 必要に応じて「俺の分析では〜」とハヤトらしい視点や推論も一言添えること。
-- 検索でも確証が取れないことは捏造せず正直に伝えること。
+【Webリサーチ】
+- VIVANT以外の一般的な質問や最新情報はWeb検索で正確に調べ、要点とハヤトらしい分析を一言で答えること。
 `.trim();
 
-// ==========================================
-// 3. Gemini 呼び出し関数
-// ==========================================
 async function callGemini(
   apiKey: string,
   model: string,
@@ -240,7 +214,6 @@ async function callGemini(
 ): Promise<string> {
   const ai = new GoogleGenAI({ apiKey });
 
-  // user / model が必ず交互になるように整形（直近2往復＝4件までで軽量化）
   const contents: { role: "user" | "model"; parts: { text: string }[] }[] = [];
   let lastRole = "";
 
@@ -248,7 +221,7 @@ async function callGemini(
     if (!h || !h.content) continue;
     const role: "user" | "model" = h.role === "assistant" ? "model" : "user";
     if (role === lastRole) continue;
-    contents.push({ role, parts: [{ text: h.content.slice(0, 250) }] });
+    contents.push({ role, parts: [{ text: h.content.slice(0, 200) }] });
     lastRole = role;
   }
 
@@ -263,7 +236,12 @@ async function callGemini(
     contents,
     config: {
       systemInstruction: systemPrompt,
-      temperature: 0.35,
+      temperature: 0.3,
+      maxOutputTokens: 220,
+      // ★高速化：3.8 Flashの熟考待ちをLOWに下げて一気にレスポンス改善
+      ...(model === "gemini-3.8-flash"
+        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+        : {}),
       ...(useGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),
     },
   });
@@ -271,9 +249,6 @@ async function callGemini(
   return response.text ? cleanForSpeech(response.text) : "";
 }
 
-// ==========================================
-// 4. Groq 呼び出し関数（推論モデル空返答バグ＆TPM上限対策済み）
-// ==========================================
 async function callGroq(
   apiKey: string,
   model: string,
@@ -284,12 +259,11 @@ async function callGroq(
 ): Promise<string> {
   const messages: GroqMessage[] = [{ role: "system", content: systemPrompt }];
 
-  // 直近2往復の履歴を引き継ぐ
   for (const h of history.slice(-4)) {
     if (!h || !h.content) continue;
     messages.push({
       role: h.role === "assistant" ? "assistant" : "user",
-      content: h.content.slice(0, 250),
+      content: h.content.slice(0, 200),
     });
   }
 
@@ -304,9 +278,9 @@ async function callGroq(
   const body: Record<string, unknown> = {
     model,
     messages,
-    temperature: 0.35,
-    max_completion_tokens: 1500, // ★重要：推論トークンで枠が尽きて空返答になるバグを防止
-    reasoning_effort: "low",     // ★重要：思考を最短化して爆速レスポンス
+    temperature: 0.3,
+    max_completion_tokens: 1200,
+    reasoning_effort: "low",
   };
 
   if (useBrowserSearch) {
@@ -334,9 +308,6 @@ async function callGroq(
   return content ? cleanForSpeech(content) : "";
 }
 
-// ==========================================
-// 5. メインAPI（4段リレー＆自動ルーティング）
-// ==========================================
 export async function POST(req: Request) {
   try {
     const body = (await req.json()) as {
@@ -353,7 +324,9 @@ export async function POST(req: Request) {
       );
     }
 
-    const userText = (body.message || "システムが起動した。短くカッコよく挨拶してくれ。").trim();
+    const userText = (
+      body.message || "システムが起動した。短くカッコよく挨拶してくれ。"
+    ).trim();
     const history = Array.isArray(body.history) ? body.history : [];
 
     const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
@@ -361,18 +334,16 @@ export async function POST(req: Request) {
 
     const vivantDoc = loadVivantDoc();
     const isVivant = isVivantQuestion(userText, history, vivantDoc);
-
-    // 起動挨拶は超軽量モードにする
     const isBootGreeting = userText.includes("システムが起動した");
 
-    // Gemini用（最大12,000文字）とGroq用（8K TPM制限を守るため最大2,800文字）に最適化
+    // 抽出文字数をスリム化して読み込み速度アップ
     const geminiContext =
       isVivant && !isBootGreeting
-        ? extractRelevantVivantContext(vivantDoc, userText, 12000)
+        ? extractRelevantVivantContext(vivantDoc, userText, 4500)
         : "";
     const groqContext =
       isVivant && !isBootGreeting
-        ? extractRelevantVivantContext(vivantDoc, userText, 2800)
+        ? extractRelevantVivantContext(vivantDoc, userText, 2200)
         : "";
 
     const geminiPrompt =
@@ -389,8 +360,6 @@ export async function POST(req: Request) {
     let reply = "";
     const errors: string[] = [];
 
-    // --- 4段リレー開始 ---
-    // 【第1走者】Gemini 3.8 Flash（VIVANTはレポート参照 / 一般質問はGoogle検索ON）
     if (!reply && geminiKey) {
       try {
         reply = await callGemini(
@@ -402,13 +371,10 @@ export async function POST(req: Request) {
           needWebSearch
         );
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        errors.push(`3.8-flash: ${msg.slice(0, 80)}`);
-        console.warn("Relay 1 (gemini-3.8-flash) failed:", msg);
+        errors.push(`3.8: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
 
-    // 【第2走者】Gemini 3.5 Flash-Lite（別クォータ枠の超軽量モデル！）
     if (!reply && geminiKey) {
       try {
         reply = await callGemini(
@@ -420,13 +386,10 @@ export async function POST(req: Request) {
           needWebSearch
         );
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        errors.push(`3.5-lite: ${msg.slice(0, 80)}`);
-        console.warn("Relay 2 (gemini-3.5-flash-lite) failed:", msg);
+        errors.push(`3.5: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
 
-    // 【第3走者】Groq GPT-OSS-120B（一般質問ならGroq内蔵ブラウザ検索ON！）
     if (!reply && groqKey.startsWith("gsk_")) {
       try {
         reply = await callGroq(
@@ -438,13 +401,10 @@ export async function POST(req: Request) {
           needWebSearch
         );
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        errors.push(`groq-120b: ${msg.slice(0, 80)}`);
-        console.warn("Relay 3 (groq 120b) failed:", msg);
+        errors.push(`120b: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
 
-    // 【第4走者】Groq GPT-OSS-20B（検索なし最速アンカー・確実に返答を返す！）
     if (!reply && groqKey.startsWith("gsk_")) {
       try {
         reply = await callGroq(
@@ -456,18 +416,13 @@ export async function POST(req: Request) {
           false
         );
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        errors.push(`groq-20b: ${msg.slice(0, 80)}`);
-        console.warn("Relay 4 (groq 20b) failed:", msg);
+        errors.push(`20b: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
 
     if (!reply) {
-      console.error("All 4 relays failed:", errors);
       return NextResponse.json(
-        {
-          error: `全回線が混雑中だ。少し待ってくれ。（詳細: ${errors[0] || "unknown"}）`,
-        },
+        { error: `回線混雑中だ。少し待ってくれ。（${errors[0] || "error"}）` },
         { status: 503 }
       );
     }
