@@ -12,9 +12,12 @@ interface ChatMessage {
   content: string;
 }
 
+type BootStep = "passcode" | "confirm_voice" | "booted";
+
 export default function Home() {
   const [passcode, setPasscode] = useState("");
-  const [isBooted, setIsBooted] = useState(false);
+  const [bootStep, setBootStep] = useState<BootStep>("passcode");
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [inputText, setInputText] = useState("");
   const [subtitle, setSubtitle] = useState("SYSTEM STANDBY...");
   const [errorMsg, setErrorMsg] = useState("");
@@ -25,11 +28,12 @@ export default function Home() {
   const [realVolume, setRealVolume] = useState(0);
   const [mouthOpen, setMouthOpen] = useState(false);
   const [isAutoLoop, setIsAutoLoop] = useState(true);
-  const [fastVoiceMode, setFastVoiceMode] = useState(false); // trueなら待ち時間0秒の爆速音声
+  const [fastVoiceMode, setFastVoiceMode] = useState(false);
   const [history, setHistory] = useState<ChatMessage[]>([]);
 
   const recognitionRef = useRef<any>(null);
   const isAutoLoopRef = useRef(true);
+  const voiceEnabledRef = useRef(true);
   const fastVoiceModeRef = useRef(false);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -40,9 +44,15 @@ export default function Home() {
   const manualSendOnEndRef = useRef(false);
   const alreadySentThisTurnRef = useRef(false);
 
+  const isBooted = bootStep === "booted";
+
   useEffect(() => {
     isAutoLoopRef.current = isAutoLoop;
   }, [isAutoLoop]);
+
+  useEffect(() => {
+    voiceEnabledRef.current = voiceEnabled;
+  }, [voiceEnabled]);
 
   useEffect(() => {
     fastVoiceModeRef.current = fastVoiceMode;
@@ -85,6 +95,31 @@ export default function Home() {
     }
   };
 
+  const stopAllAudioAndMic = () => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    try {
+      activeSourceRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    setIsSpeaking(false);
+    setIsPreparingVoice(false);
+    setIsListening(false);
+    setRealVolume(0);
+    setMouthOpen(false);
+  };
+
   useEffect(() => {
     if (!isSpeaking || !usingFallbackSpeechRef.current) {
       if (!isSpeaking) setMouthOpen(false);
@@ -97,15 +132,15 @@ export default function Home() {
     return () => clearInterval(timer);
   }, [isSpeaking]);
 
-  // マイク認識（話し中のリアルタイム表示＋タップ即送信に対応）
   const startListening = () => {
+    if (!voiceEnabledRef.current) return;
+
     const win = window as unknown as IWindow;
     const SpeechRecognition =
       win.SpeechRecognition || win.webkitSpeechRecognition;
 
     if (!SpeechRecognition) return;
 
-    // すでに聞き取り中にマイクボタンを押したら、今話した内容を即送信！
     if (isListening && recognitionRef.current) {
       manualSendOnEndRef.current = true;
       try {
@@ -122,7 +157,7 @@ export default function Home() {
 
     const recognition = new SpeechRecognition();
     recognition.lang = "ja-JP";
-    recognition.interimResults = true; // ★話している言葉を即座に表示
+    recognition.interimResults = true;
     recognition.continuous = false;
 
     recognition.onstart = () => {
@@ -162,7 +197,11 @@ export default function Home() {
 
     recognition.onerror = () => {
       setIsListening(false);
-      if (isAutoLoopRef.current && !alreadySentThisTurnRef.current) {
+      if (
+        voiceEnabledRef.current &&
+        isAutoLoopRef.current &&
+        !alreadySentThisTurnRef.current
+      ) {
         setTimeout(() => startListening(), 800);
       }
     };
@@ -190,6 +229,7 @@ export default function Home() {
   };
 
   const speakFallbackBrowser = (text: string) => {
+    if (!voiceEnabledRef.current) return;
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
     usingFallbackSpeechRef.current = true;
@@ -227,7 +267,7 @@ export default function Home() {
     utterance.onend = () => {
       setIsSpeaking(false);
       usingFallbackSpeechRef.current = false;
-      if (isAutoLoopRef.current) {
+      if (voiceEnabledRef.current && isAutoLoopRef.current) {
         setTimeout(() => startListening(), 250);
       }
     };
@@ -240,6 +280,9 @@ export default function Home() {
   };
 
   const speakText = async (text: string) => {
+    // 音声OFFモードなら喋らず終了
+    if (!voiceEnabledRef.current) return;
+
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     try {
       activeSourceRef.current?.stop();
@@ -250,7 +293,6 @@ export default function Home() {
       window.speechSynthesis.cancel();
     }
 
-    // 「⚡ 爆速モード」ONなら待ち時間0秒で即再生
     if (fastVoiceModeRef.current) {
       speakFallbackBrowser(text);
       return;
@@ -258,7 +300,7 @@ export default function Home() {
 
     setIsPreparingVoice(true);
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5500); // 5.5秒以上かかったら即切り替え
+    const timeoutId = setTimeout(() => controller.abort(), 5500);
 
     try {
       const res = await fetch("/api/tts", {
@@ -268,6 +310,11 @@ export default function Home() {
         signal: controller.signal,
       });
       clearTimeout(timeoutId);
+
+      if (!voiceEnabledRef.current) {
+        setIsPreparingVoice(false);
+        return;
+      }
 
       const data = (await res.json()) as {
         audioBase64?: string;
@@ -294,6 +341,11 @@ export default function Home() {
       }
 
       const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+      if (!voiceEnabledRef.current) {
+        setIsPreparingVoice(false);
+        return;
+      }
+
       const source = ctx.createBufferSource();
       source.buffer = audioBuffer;
       source.connect(analyser);
@@ -325,7 +377,7 @@ export default function Home() {
         setRealVolume(0);
         setMouthOpen(false);
         setIsSpeaking(false);
-        if (isAutoLoopRef.current) {
+        if (voiceEnabledRef.current && isAutoLoopRef.current) {
           setTimeout(() => startListening(), 250);
         }
       };
@@ -340,7 +392,9 @@ export default function Home() {
 
   const sendMessage = async (messageText: string) => {
     if (!messageText.trim() || isLoading) return;
-    await unlockAudioContext();
+    if (voiceEnabledRef.current) {
+      await unlockAudioContext();
+    }
 
     setErrorMsg("");
     setIsLoading(true);
@@ -364,11 +418,14 @@ export default function Home() {
 
       const data = await res.json();
       if (!res.ok) {
+        // パスコード間違いなら入力画面に戻す
+        if (res.status === 401) {
+          setBootStep("passcode");
+        }
         throw new Error(data.error || "通信エラーが発生しました。");
       }
 
       const replyText = data.reply;
-      // テキストが返ってきた瞬間に画面表示し、ローディングを即解除
       setSubtitle(replyText);
       setHistory([...newHistory, { role: "assistant", content: replyText }]);
       setInputText("");
@@ -383,18 +440,47 @@ export default function Home() {
     }
   };
 
+  // パスコード入力後 → 音声使用の確認画面へ進む
   const handleBoot = async () => {
-    if (!passcode) {
+    if (!passcode.trim()) {
       setErrorMsg("認証コードを入力してください。");
       return;
     }
     await unlockAudioContext();
     setErrorMsg("");
-    setIsBooted(true);
+    setSubtitle("音声システムを有効にしますか？");
+    setBootStep("confirm_voice");
+  };
+
+  // 音声を使う / 使わないを選択して起動
+  const handleVoiceChoice = async (useVoice: boolean) => {
+    if (useVoice) {
+      await unlockAudioContext();
+    }
+    voiceEnabledRef.current = useVoice;
+    setVoiceEnabled(useVoice);
+    isAutoLoopRef.current = useVoice;
+    setIsAutoLoop(useVoice);
+    setErrorMsg("");
+    setBootStep("booted");
     await sendMessage("システムが起動した。短くカッコよく挨拶してくれ。");
   };
 
+  const toggleVoiceEnabled = async () => {
+    const next = !voiceEnabled;
+    voiceEnabledRef.current = next;
+    setVoiceEnabled(next);
+    if (!next) {
+      isAutoLoopRef.current = false;
+      setIsAutoLoop(false);
+      stopAllAudioAndMic();
+    } else {
+      await unlockAudioContext();
+    }
+  };
+
   const toggleAutoLoop = async () => {
+    if (!voiceEnabled) return;
     await unlockAudioContext();
     const next = !isAutoLoop;
     setIsAutoLoop(next);
@@ -429,7 +515,10 @@ export default function Home() {
             TACTICAL AI INTERFACE
           </p>
           <h1 className="text-xl font-bold tracking-widest text-cyan-300">
-            HAYATO <span className="text-xs font-normal text-cyan-500">v3.8 TURBO</span>
+            HAYATO{" "}
+            <span className="text-xs font-normal text-cyan-500">
+              v3.8 TURBO
+            </span>
           </h1>
         </div>
         <div className="flex items-center gap-2 text-xs">
@@ -437,6 +526,8 @@ export default function Home() {
             className={`h-2.5 w-2.5 rounded-full ${
               isBooted
                 ? "bg-emerald-400 animate-pulse shadow-[0_0_8px_#34d399]"
+                : bootStep === "confirm_voice"
+                ? "bg-amber-400 animate-pulse"
                 : "bg-slate-600"
             }`}
           />
@@ -450,7 +541,11 @@ export default function Home() {
                 ? "LISTENING"
                 : isLoading
                 ? "THINKING"
-                : "ONLINE"
+                : voiceEnabled
+                ? "ONLINE"
+                : "TEXT ONLY"
+              : bootStep === "confirm_voice"
+              ? "AUDIO CHECK"
               : "OFFLINE"}
           </span>
         </div>
@@ -536,7 +631,7 @@ export default function Home() {
 
         {/* 字幕エリア */}
         <div className="mt-4 w-full min-h-[76px] rounded-xl bg-slate-900/80 border border-cyan-500/25 p-3.5 text-center flex items-center justify-center">
-          <p className="text-sm leading-relaxed text-cyan-100/90 line-clamp-3">
+          <p className="text-sm leading-relaxed text-cyan-100/90 line-clamp-4">
             {subtitle}
           </p>
         </div>
@@ -550,7 +645,7 @@ export default function Home() {
 
       {/* 操作パネル */}
       <footer className="w-full max-w-md pb-2 space-y-2.5">
-        {!isBooted ? (
+        {bootStep === "passcode" && (
           <div className="space-y-2.5">
             <input
               type="password"
@@ -558,6 +653,7 @@ export default function Home() {
               placeholder="CLEARANCE CODE（認証コード）"
               value={passcode}
               onChange={(e) => setPasscode(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleBoot()}
               className="w-full rounded-xl bg-slate-900 border border-cyan-500/40 px-4 py-3 text-center text-base tracking-widest text-cyan-100 placeholder:text-cyan-500/40 focus:outline-none focus:border-cyan-300"
             />
             <button
@@ -566,52 +662,103 @@ export default function Home() {
               disabled={isLoading}
               className="w-full py-4 rounded-xl bg-cyan-500 hover:bg-cyan-400 active:scale-[0.98] disabled:opacity-50 text-slate-950 font-bold tracking-[0.2em] transition shadow-[0_0_20px_rgba(34,211,238,0.4)]"
             >
-              {isLoading ? "BOOTING..." : "SYSTEM BOOT"}
+              SYSTEM BOOT
             </button>
           </div>
-        ) : (
-          <div className="space-y-2">
-            <div className="grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={toggleAutoLoop}
-                className={`py-2.5 rounded-xl text-[11px] font-bold border transition ${
-                  isAutoLoop
-                    ? "bg-emerald-500/20 border-emerald-400 text-emerald-300"
-                    : "bg-slate-900 border-slate-700 text-slate-400"
-                }`}
-              >
-                {isAutoLoop ? "● 連続通話" : "○ 連続OFF"}
-              </button>
+        )}
 
+        {bootStep === "confirm_voice" && (
+          <div className="space-y-3 rounded-2xl bg-slate-900/90 border border-cyan-400/50 p-4 shadow-[0_0_20px_rgba(34,211,238,0.2)]">
+            <p className="text-center text-xs leading-relaxed text-cyan-100">
+              音声（マイク入力・ハヤトの声）を使用しますか？
+            </p>
+            <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
-                onClick={async () => {
-                  await unlockAudioContext();
-                  startListening();
-                }}
-                disabled={isLoading || isSpeaking}
-                className={`py-2.5 rounded-xl text-[11px] font-bold border transition ${
-                  isListening
-                    ? "bg-rose-500/25 border-rose-400 text-rose-200 animate-pulse"
-                    : "bg-cyan-500/20 border-cyan-400 text-cyan-300"
-                }`}
+                onClick={() => handleVoiceChoice(true)}
+                className="py-3.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 active:scale-[0.98] text-slate-950 font-bold text-xs tracking-wider transition shadow-[0_0_16px_rgba(34,211,238,0.4)]"
               >
-                {isListening ? "🔴 送信する" : "🎤 話す"}
+                🔊 音声を使う
               </button>
-
               <button
                 type="button"
-                onClick={() => setFastVoiceMode((v) => !v)}
-                className={`py-2.5 rounded-xl text-[11px] font-bold border transition ${
-                  fastVoiceMode
-                    ? "bg-amber-500/20 border-amber-400 text-amber-300"
-                    : "bg-indigo-500/20 border-indigo-400 text-indigo-200"
-                }`}
+                onClick={() => handleVoiceChoice(false)}
+                className="py-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 active:scale-[0.98] border border-cyan-500/40 text-cyan-100 font-bold text-xs tracking-wider transition"
               >
-                {fastVoiceMode ? "⚡ 爆速声" : "🎙️ AI高音質"}
+                🔇 文字のみ
               </button>
             </div>
+            <button
+              type="button"
+              onClick={() => {
+                setBootStep("passcode");
+                setSubtitle("SYSTEM STANDBY...");
+              }}
+              className="w-full py-1 text-[11px] text-cyan-400/70 hover:text-cyan-300"
+            >
+              ← 認証コード入力に戻る
+            </button>
+          </div>
+        )}
+
+        {bootStep === "booted" && (
+          <div className="space-y-2">
+            {voiceEnabled ? (
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={toggleVoiceEnabled}
+                  className="py-2.5 rounded-xl text-[11px] font-bold border bg-cyan-500/15 border-cyan-400/60 text-cyan-200 transition"
+                >
+                  🔊 音声 ON（タップで消音）
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleAutoLoop}
+                  className={`py-2.5 rounded-xl text-[11px] font-bold border transition ${
+                    isAutoLoop
+                      ? "bg-emerald-500/20 border-emerald-400 text-emerald-300"
+                      : "bg-slate-900 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  {isAutoLoop ? "● 連続通話 ON" : "○ 連続通話 OFF"}
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await unlockAudioContext();
+                    startListening();
+                  }}
+                  disabled={isLoading || isSpeaking}
+                  className={`py-2.5 rounded-xl text-[11px] font-bold border transition ${
+                    isListening
+                      ? "bg-rose-500/25 border-rose-400 text-rose-200 animate-pulse"
+                      : "bg-cyan-500/20 border-cyan-400 text-cyan-300"
+                  }`}
+                >
+                  {isListening ? "🔴 送信する" : "🎤 話す"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFastVoiceMode((v) => !v)}
+                  className={`py-2.5 rounded-xl text-[11px] font-bold border transition ${
+                    fastVoiceMode
+                      ? "bg-amber-500/20 border-amber-400 text-amber-300"
+                      : "bg-indigo-500/20 border-indigo-400 text-indigo-200"
+                  }`}
+                >
+                  {fastVoiceMode ? "⚡ 爆速声" : "🎙️ AI高音質"}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={toggleVoiceEnabled}
+                className="w-full py-2.5 rounded-xl text-xs font-bold border bg-slate-900 border-slate-700 text-slate-300 hover:border-cyan-500/50 transition"
+              >
+                🔇 音声 OFF 中（タップで音声を使う）
+              </button>
+            )}
 
             <div className="flex gap-2">
               <input
