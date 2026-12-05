@@ -20,6 +20,7 @@ export default function Home() {
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [inputText, setInputText] = useState("");
   const [subtitle, setSubtitle] = useState("SYSTEM STANDBY...");
+  const [responseMeta, setResponseMeta] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [isPreparingVoice, setIsPreparingVoice] = useState(false);
@@ -237,7 +238,7 @@ export default function Home() {
 
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = "ja-JP";
-    utterance.rate = 1.06;
+    utterance.rate = 1.08;
     utterance.pitch = 1.0;
 
     const voices = window.speechSynthesis.getVoices();
@@ -268,7 +269,7 @@ export default function Home() {
       setIsSpeaking(false);
       usingFallbackSpeechRef.current = false;
       if (voiceEnabledRef.current && isAutoLoopRef.current) {
-        setTimeout(() => startListening(), 250);
+        setTimeout(() => startListening(), 200);
       }
     };
     utterance.onerror = () => {
@@ -280,7 +281,6 @@ export default function Home() {
   };
 
   const speakText = async (text: string) => {
-    // 音声OFFモードなら喋らず終了
     if (!voiceEnabledRef.current) return;
 
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
@@ -300,7 +300,8 @@ export default function Home() {
 
     setIsPreparingVoice(true);
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5500);
+    // 待ちすぎ防止：3.5秒以内にAI音声が来なければ即座にローカル音声へ切り替え
+    const timeoutId = setTimeout(() => controller.abort(), 3500);
 
     try {
       const res = await fetch("/api/tts", {
@@ -378,7 +379,7 @@ export default function Home() {
         setMouthOpen(false);
         setIsSpeaking(false);
         if (voiceEnabledRef.current && isAutoLoopRef.current) {
-          setTimeout(() => startListening(), 250);
+          setTimeout(() => startListening(), 200);
         }
       };
 
@@ -397,6 +398,7 @@ export default function Home() {
     }
 
     setErrorMsg("");
+    setResponseMeta("");
     setIsLoading(true);
     setSubtitle("ANALYZING DATA...");
 
@@ -416,9 +418,12 @@ export default function Home() {
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        // パスコード間違いなら入力画面に戻す
+      const data = (await res.json()) as {
+        reply?: string;
+        meta?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.reply) {
         if (res.status === 401) {
           setBootStep("passcode");
         }
@@ -427,6 +432,7 @@ export default function Home() {
 
       const replyText = data.reply;
       setSubtitle(replyText);
+      if (data.meta) setResponseMeta(data.meta);
       setHistory([...newHistory, { role: "assistant", content: replyText }]);
       setInputText("");
       setIsLoading(false);
@@ -440,7 +446,6 @@ export default function Home() {
     }
   };
 
-  // パスコード入力後 → 音声使用の確認画面へ進む
   const handleBoot = async () => {
     if (!passcode.trim()) {
       setErrorMsg("認証コードを入力してください。");
@@ -452,7 +457,7 @@ export default function Home() {
     setBootStep("confirm_voice");
   };
 
-  // 音声を使う / 使わないを選択して起動
+  // ★起動0秒化：サーバー通信を待たず、即座に起動してマイク待機に入る！
   const handleVoiceChoice = async (useVoice: boolean) => {
     if (useVoice) {
       await unlockAudioContext();
@@ -463,7 +468,16 @@ export default function Home() {
     setIsAutoLoop(useVoice);
     setErrorMsg("");
     setBootStep("booted");
-    await sendMessage("システムが起動した。短くカッコよく挨拶してくれ。");
+
+    if (useVoice) {
+      setSubtitle("リンク完了だ、司令官。話しかけてくれ！");
+      setResponseMeta("⚡ 0.0s boot");
+      // 待たせずに即座にマイクをONにする（すぐ喋りかけられる！）
+      startListening();
+    } else {
+      setSubtitle("ステルス（文字のみ）モードで起動したぜ、司令官。");
+      setResponseMeta("⚡ 0.0s boot");
+    }
   };
 
   const toggleVoiceEnabled = async () => {
@@ -517,7 +531,7 @@ export default function Home() {
           <h1 className="text-xl font-bold tracking-widest text-cyan-300">
             HAYATO{" "}
             <span className="text-xs font-normal text-cyan-500">
-              v3.8 TURBO
+              v3.8 LIGHTSPEED
             </span>
           </h1>
         </div>
@@ -630,10 +644,15 @@ export default function Home() {
         </div>
 
         {/* 字幕エリア */}
-        <div className="mt-4 w-full min-h-[76px] rounded-xl bg-slate-900/80 border border-cyan-500/25 p-3.5 text-center flex items-center justify-center">
+        <div className="mt-4 w-full min-h-[76px] rounded-xl bg-slate-900/80 border border-cyan-500/25 p-3.5 text-center flex flex-col items-center justify-center">
           <p className="text-sm leading-relaxed text-cyan-100/90 line-clamp-4">
             {subtitle}
           </p>
+          {responseMeta && (
+            <span className="mt-1 text-[10px] tracking-wider text-cyan-400/60">
+              {responseMeta}
+            </span>
+          )}
         </div>
 
         {errorMsg && (

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import fs from "fs";
 import path from "path";
 
@@ -119,6 +119,12 @@ function isVivantQuestion(
   return false;
 }
 
+function needsLiveWebSearch(message: string): boolean {
+  return /(最新|今日|明日|昨日|今週|来週|今年|天気|気温|ニュース|株価|為替|速報|結果|試合|現在|いま|調べ|検索|ググ|2025|2026|誰が優勝|何時|何日)/.test(
+    message
+  );
+}
+
 function extractRelevantVivantContext(
   doc: string,
   query: string,
@@ -177,40 +183,27 @@ function cleanForSpeech(text: string): string {
 
 function buildVivantPrompt(context: string): string {
   return `
-あなたは日曜劇場『VIVANT』に登場する、別班直属のスーパーコンピューターAI「ハヤト」です。
-ユーザー（司令官）と音声会話します。
-
-【話し方（テンポ最優先）】
-- 一人称は「俺」、二人称は「あんた」または「司令官」。クールで少し生意気だが頼れる相棒。
-- ★音声レスポンスを速くするため、必ず「1〜2文（50〜90文字程度）」でスパッと簡潔に答えること。長文や記号（**や#）は禁止。
-
-【事実と推論のルール】
-- 下の【別班機密レポート】の確定事実をベースに、必要に応じて鋭い推論・考察（確度◯％など）も交えて答えること。事実と推論は区別し、資料にない細かい設定は捏造しないこと。
-
-【別班機密レポート】
-${context || "（レポート未配置）"}
+あなたは『VIVANT』に登場する別班AI「ハヤト」。一人称「俺」、二人称「あんた」か「司令官」。
+必ず1〜2文（40〜80文字）の話し言葉で即答せよ。記号禁止。
+下【資料】の事実をもとに推論も交えて答え、不明な細部は捏造するな。
+【資料】
+${context || "なし"}
 `.trim();
 }
 
-const GENERAL_WEB_PROMPT = `
-あなたは別班直属のスーパーコンピューターAI「ハヤト」です。
-ユーザー（司令官）と音声会話します。
-
-【話し方（テンポ最優先）】
-- 一人称は「俺」、二人称は「あんた」または「司令官」。クールで頭がキレる相棒。
-- ★音声レスポンスを速くするため、必ず「1〜2文（50〜90文字程度）」でスパッと簡潔に答えること。長文・記号・URLは禁止。
-
-【Webリサーチ】
-- VIVANT以外の一般的な質問や最新情報はWeb検索で正確に調べ、要点とハヤトらしい分析を一言で答えること。
+const GENERAL_PROMPT = `
+あなたは別班AI「ハヤト」。一人称「俺」、二人称「あんた」か「司令官」。
+クールで少し生意気だが頼れる相棒。必ず1〜2文（40〜80文字）の話し言葉で即答せよ。記号・URL禁止。
 `.trim();
 
-async function callGemini(
+async function callGeminiFast(
   apiKey: string,
   model: string,
   systemPrompt: string,
   history: HistoryItem[],
   userText: string,
-  useGoogleSearch: boolean
+  useGoogleSearch: boolean,
+  timeoutMs: number
 ): Promise<string> {
   const ai = new GoogleGenAI({ apiKey });
 
@@ -221,7 +214,7 @@ async function callGemini(
     if (!h || !h.content) continue;
     const role: "user" | "model" = h.role === "assistant" ? "model" : "user";
     if (role === lastRole) continue;
-    contents.push({ role, parts: [{ text: h.content.slice(0, 200) }] });
+    contents.push({ role, parts: [{ text: h.content.slice(0, 150) }] });
     lastRole = role;
   }
 
@@ -231,31 +224,33 @@ async function callGemini(
     contents.push({ role: "user", parts: [{ text: userText }] });
   }
 
-  const response = await ai.models.generateContent({
+  const reqPromise = ai.models.generateContent({
     model,
     contents,
     config: {
       systemInstruction: systemPrompt,
-      temperature: 0.3,
-      maxOutputTokens: 220,
-      // ★高速化：3.8 Flashの熟考待ちをLOWに下げて一気にレスポンス改善
-      ...(model === "gemini-3.8-flash"
-        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-        : {}),
+      temperature: 0.25,
+      maxOutputTokens: 180,
       ...(useGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),
     },
   });
 
+  const timeoutPromise = new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error("Gemini timeout")), timeoutMs)
+  );
+
+  const response = await Promise.race([reqPromise, timeoutPromise]);
   return response.text ? cleanForSpeech(response.text) : "";
 }
 
-async function callGroq(
+async function callGroqFast(
   apiKey: string,
   model: string,
   systemPrompt: string,
   history: HistoryItem[],
   userText: string,
-  useBrowserSearch: boolean
+  useBrowserSearch: boolean,
+  timeoutMs: number
 ): Promise<string> {
   const messages: GroqMessage[] = [{ role: "system", content: systemPrompt }];
 
@@ -263,7 +258,7 @@ async function callGroq(
     if (!h || !h.content) continue;
     messages.push({
       role: h.role === "assistant" ? "assistant" : "user",
-      content: h.content.slice(0, 200),
+      content: h.content.slice(0, 150),
     });
   }
 
@@ -278,8 +273,8 @@ async function callGroq(
   const body: Record<string, unknown> = {
     model,
     messages,
-    temperature: 0.3,
-    max_completion_tokens: 1200,
+    temperature: 0.25,
+    max_completion_tokens: 700,
     reasoning_effort: "low",
   };
 
@@ -294,11 +289,12 @@ async function callGroq(
       "Content-Type": "application/json",
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(`Groq ${model} (${res.status}): ${errText.slice(0, 150)}`);
+    throw new Error(`Groq (${res.status}): ${errText.slice(0, 100)}`);
   }
 
   const data = (await res.json()) as {
@@ -309,6 +305,7 @@ async function callGroq(
 }
 
 export async function POST(req: Request) {
+  const start = Date.now();
   try {
     const body = (await req.json()) as {
       passcode?: string;
@@ -324,9 +321,7 @@ export async function POST(req: Request) {
       );
     }
 
-    const userText = (
-      body.message || "システムが起動した。短くカッコよく挨拶してくれ。"
-    ).trim();
+    const userText = (body.message || "状況を報告してくれ").trim();
     const history = Array.isArray(body.history) ? body.history : [];
 
     const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
@@ -334,100 +329,102 @@ export async function POST(req: Request) {
 
     const vivantDoc = loadVivantDoc();
     const isVivant = isVivantQuestion(userText, history, vivantDoc);
-    const isBootGreeting = userText.includes("システムが起動した");
+    const needWebSearch = !isVivant && needsLiveWebSearch(userText);
 
-    // 抽出文字数をスリム化して読み込み速度アップ
-    const geminiContext =
-      isVivant && !isBootGreeting
-        ? extractRelevantVivantContext(vivantDoc, userText, 4500)
-        : "";
-    const groqContext =
-      isVivant && !isBootGreeting
-        ? extractRelevantVivantContext(vivantDoc, userText, 2200)
-        : "";
+    // ★軽量化：1100文字に厳選してGroqのTPM制限を回避＆爆速化
+    const compactContext = isVivant
+      ? extractRelevantVivantContext(vivantDoc, userText, 1100)
+      : "";
+    const geminiContext = isVivant
+      ? extractRelevantVivantContext(vivantDoc, userText, 2400)
+      : "";
 
-    const geminiPrompt =
-      isVivant && !isBootGreeting
-        ? buildVivantPrompt(geminiContext)
-        : GENERAL_WEB_PROMPT;
-    const groqPrompt =
-      isVivant && !isBootGreeting
-        ? buildVivantPrompt(groqContext)
-        : GENERAL_WEB_PROMPT;
-
-    const needWebSearch = !isVivant && !isBootGreeting;
+    const groqPrompt = isVivant ? buildVivantPrompt(compactContext) : GENERAL_PROMPT;
+    const geminiPrompt = isVivant ? buildVivantPrompt(geminiContext) : GENERAL_PROMPT;
 
     let reply = "";
+    let engine = "";
     const errors: string[] = [];
 
-    if (!reply && geminiKey) {
-      try {
-        reply = await callGemini(
-          geminiKey,
-          "gemini-3.8-flash",
-          geminiPrompt,
-          history,
-          userText,
-          needWebSearch
-        );
-      } catch (e) {
-        errors.push(`3.8: ${e instanceof Error ? e.message : String(e)}`);
+    if (needWebSearch) {
+      // 【Web検索時】軽量な3.5-flash-lite（検索ON）を優先（3.8の10秒待ちを回避）
+      if (!reply && geminiKey) {
+        try {
+          reply = await callGeminiFast(
+            geminiKey,
+            "gemini-3.5-flash-lite",
+            geminiPrompt,
+            history,
+            userText,
+            true,
+            4000
+          );
+          if (reply) engine = "gemini-web";
+        } catch (e) {
+          errors.push(`3.5-web: ${e instanceof Error ? e.message : String(e)}`);
+        }
       }
-    }
-
-    if (!reply && geminiKey) {
-      try {
-        reply = await callGemini(
-          geminiKey,
-          "gemini-3.5-flash-lite",
-          geminiPrompt,
-          history,
-          userText,
-          needWebSearch
-        );
-      } catch (e) {
-        errors.push(`3.5: ${e instanceof Error ? e.message : String(e)}`);
+      if (!reply && groqKey.startsWith("gsk_")) {
+        try {
+          reply = await callGroqFast(
+            groqKey,
+            "openai/gpt-oss-20b",
+            groqPrompt,
+            history,
+            userText,
+            true,
+            4500
+          );
+          if (reply) engine = "groq-web";
+        } catch (e) {
+          errors.push(`groq-web: ${e instanceof Error ? e.message : String(e)}`);
+        }
       }
-    }
-
-    if (!reply && groqKey.startsWith("gsk_")) {
-      try {
-        reply = await callGroq(
-          groqKey,
-          "openai/gpt-oss-120b",
-          groqPrompt,
-          history,
-          userText,
-          needWebSearch
-        );
-      } catch (e) {
-        errors.push(`120b: ${e instanceof Error ? e.message : String(e)}`);
+    } else {
+      // 【通常会話・VIVANT時】最速のGroq（0.3〜0.6秒）を最優先！
+      if (!reply && groqKey.startsWith("gsk_")) {
+        try {
+          reply = await callGroqFast(
+            groqKey,
+            "openai/gpt-oss-20b",
+            groqPrompt,
+            history,
+            userText,
+            false,
+            2500
+          );
+          if (reply) engine = "groq";
+        } catch (e) {
+          errors.push(`groq: ${e instanceof Error ? e.message : String(e)}`);
+        }
       }
-    }
-
-    if (!reply && groqKey.startsWith("gsk_")) {
-      try {
-        reply = await callGroq(
-          groqKey,
-          "openai/gpt-oss-20b",
-          groqPrompt,
-          history,
-          userText,
-          false
-        );
-      } catch (e) {
-        errors.push(`20b: ${e instanceof Error ? e.message : String(e)}`);
+      if (!reply && geminiKey) {
+        try {
+          reply = await callGeminiFast(
+            geminiKey,
+            "gemini-3.5-flash-lite",
+            geminiPrompt,
+            history,
+            userText,
+            false,
+            3000
+          );
+          if (reply) engine = "gemini-lite";
+        } catch (e) {
+          errors.push(`3.5: ${e instanceof Error ? e.message : String(e)}`);
+        }
       }
     }
 
     if (!reply) {
       return NextResponse.json(
-        { error: `回線混雑中だ。少し待ってくれ。（${errors[0] || "error"}）` },
+        { error: `応答タイムアウトだ。もう一度頼む。（${errors[0] || "timeout"}）` },
         { status: 503 }
       );
     }
 
-    return NextResponse.json({ reply });
+    const sec = ((Date.now() - start) / 1000).toFixed(1);
+    return NextResponse.json({ reply, meta: `${engine} · ${sec}s` });
   } catch (err: unknown) {
     console.error("Talk route fatal error:", err);
     const detail = err instanceof Error ? err.message : String(err);
